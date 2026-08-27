@@ -41,10 +41,22 @@ namespace UnityDataMiner
 
         public string CorlibZipPath { get; }
 
+        /// <summary>Per-platform corlibs, published for <see cref="HasPlatformSpecificCorlibs"/> versions.</summary>
+        public string CorlibWindowsZipPath { get; }
+
+        public string CorlibLinuxZipPath { get; }
+
+        public string CorlibMacOsZipPath { get; }
+
+        public bool HasPlatformSpecificCorlibs => Version >= _firstPlatformSpecificCorlibVersion;
+
         public string LibIl2CppSourceZipPath { get; }
 
         public bool IsRunNeeded => !File.Exists(ZipFilePath) || !File.Exists(NuGetPackagePath) ||
                                    !File.Exists(CorlibZipPath) ||
+                                   HasPlatformSpecificCorlibs && (!File.Exists(CorlibWindowsZipPath) ||
+                                                                  !File.Exists(CorlibLinuxZipPath) ||
+                                                                  !File.Exists(CorlibMacOsZipPath)) ||
                                    !File.Exists(LibIl2CppSourceZipPath) ||
                                    !Version.IsMonolithic() && !Directory.Exists(AndroidPath);
 
@@ -84,6 +96,9 @@ namespace UnityDataMiner
             ZipFilePath = Path.Combine(repositoryPath, "libraries", zipName);
             AndroidPath = Path.Combine(repositoryPath, "android", versionName);
             CorlibZipPath = Path.Combine(repositoryPath, "corlibs", zipName);
+            CorlibWindowsZipPath = Path.Combine(repositoryPath, "corlibs", "win32", zipName);
+            CorlibLinuxZipPath = Path.Combine(repositoryPath, "corlibs", "linux", zipName);
+            CorlibMacOsZipPath = Path.Combine(repositoryPath, "corlibs", "macos", zipName);
             LibIl2CppSourceZipPath = Path.Combine(repositoryPath, "libil2cpp-source", zipName);
             NuGetPackagePath = Path.Combine(repositoryPath, "packages", $"{NuGetVersion}.nupkg");
             InfoCacheDir = Path.Combine(repositoryPath, "versions", $"{id}");
@@ -103,10 +118,37 @@ namespace UnityDataMiner
 
         private static readonly UnityVersion _firstLinuxVersion = new(2018, 1, 5);
 
+        // From 2021.2 onwards the Mono corlibs are platform specific: the editor ships
+        // lib/mono/unityjit-{win32,linux,macos} instead of a single lib/mono/4.5. Publishing only
+        // one of them hands Windows games a corlib full of Unix interop (mscorlib P/Invoking
+        // System.Native), which fails at runtime with DllNotFoundException.
+        private static readonly UnityVersion _firstPlatformSpecificCorlibVersion = new(2021, 2);
+
         // First modular version where own native player is included in the default installer
         private static readonly UnityVersion _firstMergedModularVersion = new(5, 4, 0, UnityVersionType.Beta, 8);
 
         // TODO: Might need to define more DLLs? This should be enough for basic unhollowing.
+        /// <summary>
+        /// Extracts one Mono corlib profile out of an editor archive and zips it up.
+        /// </summary>
+        private async Task ExtractCorlibProfileAsync(string archivePath, string outputDirectory,
+            string profilePath, string zipPath, CancellationToken cancellationToken)
+        {
+            await ExtractAsync(archivePath, outputDirectory,
+                _importantCorlibs.Select(s => $"{profilePath}/{s}.dll").ToArray(), cancellationToken);
+
+            if (!Directory.Exists(outputDirectory) ||
+                Directory.GetFiles(outputDirectory, "*.dll").Length <= 0)
+            {
+                throw new Exception($"Corlibs directory is empty for profile {profilePath}");
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(zipPath)!);
+
+            File.Delete(zipPath);
+            ZipFile.CreateFromDirectory(outputDirectory, zipPath);
+        }
+
         private static readonly string[] _importantCorlibs =
         {
             "Microsoft.CSharp",
@@ -442,30 +484,56 @@ namespace UnityDataMiner
                     }
                 }
 
-                if (!File.Exists(CorlibZipPath))
+                if (!File.Exists(CorlibZipPath) || (HasPlatformSpecificCorlibs && (
+                        !File.Exists(CorlibWindowsZipPath) || !File.Exists(CorlibLinuxZipPath) ||
+                        !File.Exists(CorlibMacOsZipPath))))
                 {
                     using (var stopwatch = new AutoStopwatch())
                     {
                         // TODO: Maybe grab both 2.0 and 4.5 DLLs for < 2018 monos
-                        var corlibPath = isLegacyDownload switch
+                        var monoRoot = isLegacyDownload switch
                         {
-                            true => "Data/Mono/lib/mono/2.0",
+                            true => "Data/Mono/lib/mono",
                             false when HasLinuxEditor || !HasModularPlayer =>
-                                "Editor/Data/MonoBleedingEdge/lib/mono/4.5",
-                            false => "./Unity/Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5",
+                                "Editor/Data/MonoBleedingEdge/lib/mono",
+                            false => "./Unity/Unity.app/Contents/MonoBleedingEdge/lib/mono",
                         };
 
-                        await ExtractAsync(corlibArchivePath, corlibDirectory,
-                            _importantCorlibs.Select(s => $"{corlibPath}/{s}.dll").ToArray(), cancellationToken);
+                        // The generic profile. Kept as-is so existing consumers of
+                        // corlibs/<version>.zip keep working.
+                        var legacyProfile = isLegacyDownload ? "2.0" : "4.5";
 
-                        if (!Directory.Exists(corlibDirectory) ||
-                            Directory.GetFiles(corlibDirectory, "*.dll").Length <= 0)
+                        await ExtractCorlibProfileAsync(corlibArchivePath, corlibDirectory,
+                            $"{monoRoot}/{legacyProfile}", CorlibZipPath, cancellationToken);
+
+                        // From 2021.2 the runtime corlibs are per-platform. Publish each one
+                        // separately so consumers can pick the profile matching their game;
+                        // the generic zip above is NOT correct for Windows on these versions.
+                        if (HasPlatformSpecificCorlibs)
                         {
-                            throw new Exception("Corlibs directory is empty");
-                        }
+                            foreach (var (profile, zipPath) in new[]
+                                     {
+                                         ("unityjit-win32", CorlibWindowsZipPath),
+                                         ("unityjit-linux", CorlibLinuxZipPath),
+                                         ("unityjit-macos", CorlibMacOsZipPath),
+                                     })
+                            {
+                                var profileDirectory = Path.Combine(tmpDirectory, profile);
 
-                        File.Delete(CorlibZipPath);
-                        ZipFile.CreateFromDirectory(corlibDirectory, CorlibZipPath);
+                                try
+                                {
+                                    await ExtractCorlibProfileAsync(corlibArchivePath, profileDirectory,
+                                        $"{monoRoot}/{profile}", zipPath, cancellationToken);
+                                }
+                                catch (Exception e)
+                                {
+                                    // Not every editor archive lays these out identically; a missing
+                                    // platform profile must not fail the whole mine run.
+                                    Log.Warning(e, "[{Version}] Could not extract corlib profile {Profile}",
+                                        Version, profile);
+                                }
+                            }
+                        }
 
                         Log.Information("[{Version}] Extracted corlibs in {Time}", Version, stopwatch.Elapsed);
                     }

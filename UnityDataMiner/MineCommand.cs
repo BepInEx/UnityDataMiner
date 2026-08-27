@@ -54,6 +54,9 @@ public class MineCommand : RootCommand
             Directory.CreateDirectory(Path.Combine(Repository.FullName, "libraries"));
             Directory.CreateDirectory(Path.Combine(Repository.FullName, "packages"));
             Directory.CreateDirectory(Path.Combine(Repository.FullName, "corlibs"));
+            Directory.CreateDirectory(Path.Combine(Repository.FullName, "corlibs", "win32"));
+            Directory.CreateDirectory(Path.Combine(Repository.FullName, "corlibs", "linux"));
+            Directory.CreateDirectory(Path.Combine(Repository.FullName, "corlibs", "macos"));
             Directory.CreateDirectory(Path.Combine(Repository.FullName, "libil2cpp-source"));
             Directory.CreateDirectory(Path.Combine(Repository.FullName, "android"));
             Directory.CreateDirectory(Path.Combine(Repository.FullName, "versions"));
